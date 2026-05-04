@@ -1,0 +1,705 @@
+"""Market Research Daemon — 24/7 background intelligence gathering.
+
+Runs as a background asyncio task when the server starts.
+Research spiders continuously fetch market data, analyze trends,
+and store findings to disk. Money Maker reads this pre-fetched
+intel instantly when the user asks — no delay.
+
+Cycle: fetch raw data → spider analyzes → store findings → sleep → repeat
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
+
+# Daemon uptime tracking (for achievement: cron_overlord)
+_daemon_started_at: float = 0.0
+
+
+def get_daemon_uptime_hours() -> float:
+    """Return how long the market daemon has been running, in hours."""
+    if _daemon_started_at == 0.0:
+        return 0.0
+    return (time.time() - _daemon_started_at) / 3600
+
+DATA_DIR = Path(__file__).parent.parent.parent.parent / "data"
+INTEL_DIR = DATA_DIR / "market_intel"
+STATE_DIR = INTEL_DIR / "_state"
+
+# Research intervals (seconds)
+MARKET_INTERVAL = 900     # 15 min — stock/crypto prices
+DEEP_INTERVAL = 3600      # 1 hour — deep analysis via LLM
+GAMBLING_INTERVAL = 1800  # 30 min — odds/lines (change less frequently)
+
+
+def _ensure_dirs():
+    INTEL_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _save_intel(category: str, data: dict):
+    """Save research findings to disk."""
+    _ensure_dirs()
+    filepath = INTEL_DIR / f"{category}.json"
+    # Keep history — append to a rolling log
+    history_file = INTEL_DIR / f"{category}_history.jsonl"
+
+    # Current snapshot
+    data["timestamp"] = datetime.now().isoformat()
+    filepath.write_text(json.dumps(data, indent=2, default=str))
+
+    # Append to rolling history (keep last 200 entries)
+    with open(history_file, "a") as f:
+        f.write(json.dumps(data, default=str) + "\n")
+
+    # Trim history
+    try:
+        lines = history_file.read_text().strip().split("\n")
+        if len(lines) > 200:
+            history_file.write_text("\n".join(lines[-200:]) + "\n")
+    except Exception:
+        pass
+
+
+_http_client: "httpx.AsyncClient | None" = None
+
+def _is_public_http_url(url: str) -> bool:
+    """Basic SSRF guard for daemon-configured sources."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower().strip()
+        if not host:
+            return False
+        if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+            return False
+        # Block literal private IPs (DNS rebinding is out of scope here).
+        try:
+            import ipaddress
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+async def _fetch_url(url: str, timeout: int = 15) -> str:
+    """Fetch URL with httpx — no shell, no subprocess, no SSRF vector."""
+    global _http_client
+    import httpx
+    if _http_client is None:
+        _http_client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    try:
+        if not _is_public_http_url(url):
+            return "Error: blocked_url"
+        resp = await _http_client.get(url)
+        return resp.text
+    except Exception as e:
+        return f"Error: {e}"
+
+
+    # _fetch_cmd removed — all HTTP calls now use _fetch_url (httpx, no shell)
+
+
+async def _fetch_stock_prices() -> dict:
+    """Fetch current prices for major indices and watchlist."""
+    symbols = ["SPY", "QQQ", "DIA", "IWM", "VTI",  # indices
+               "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA",  # big tech
+               "VYM", "SCHD", "JEPI", "O", "AGNC",  # dividends
+               ]
+
+    # Load user's watchlist and positions (with ticker validation)
+    import re as _re
+    TICKER_RE = _re.compile(r"^[A-Z0-9._-]{1,10}$")
+    portfolio_file = DATA_DIR / "portfolio.json"
+    if portfolio_file.exists():
+        try:
+            portfolio = json.loads(portfolio_file.read_text())
+            for acct in portfolio.get("accounts", {}).values():
+                for pos in acct.get("positions", []):
+                    ticker = pos.get("ticker", "").upper()
+                    if ticker and TICKER_RE.match(ticker) and ticker not in symbols:
+                        symbols.append(ticker)
+            for w in portfolio.get("watchlist", []):
+                ticker = w.get("ticker", "").upper()
+                if ticker and TICKER_RE.match(ticker) and ticker not in symbols:
+                    symbols.append(ticker)
+        except Exception:
+            pass
+
+    prices = {}
+    # Batch fetch via Yahoo Finance (httpx, no shell)
+    sym_str = ",".join(symbols[:30])  # limit batch size
+    raw = await _fetch_url(
+        f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={sym_str}&fields=regularMarketPrice,regularMarketChange,regularMarketChangePercent,regularMarketDayHigh,regularMarketDayLow,regularMarketVolume,fiftyTwoWeekHigh,fiftyTwoWeekLow,trailingAnnualDividendYield"
+    )
+
+    try:
+        data = json.loads(raw)
+        for q in data.get("quoteResponse", {}).get("result", []):
+            prices[q.get("symbol", "")] = {
+                "price": q.get("regularMarketPrice", 0),
+                "change": q.get("regularMarketChange", 0),
+                "change_pct": q.get("regularMarketChangePercent", 0),
+                "high": q.get("regularMarketDayHigh", 0),
+                "low": q.get("regularMarketDayLow", 0),
+                "volume": q.get("regularMarketVolume", 0),
+                "52w_high": q.get("fiftyTwoWeekHigh", 0),
+                "52w_low": q.get("fiftyTwoWeekLow", 0),
+                "div_yield": q.get("trailingAnnualDividendYield", 0),
+            }
+    except Exception as e:
+        logger.warning(f"Stock price fetch failed: {e}")
+
+    return prices
+
+
+async def _fetch_crypto_prices() -> dict:
+    """Fetch crypto prices from CoinGecko (httpx, no shell)."""
+    raw = await _fetch_url(
+        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,cardano,dogecoin,chainlink,avalanche-2,polkadot,polygon-ecosystem-token,uniswap&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true&include_market_cap=true"
+    )
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+async def _fetch_fear_greed() -> dict:
+    """Fetch crypto fear & greed index (httpx, no shell)."""
+    raw = await _fetch_url("https://api.alternative.me/fng/?limit=1")
+    try:
+        data = json.loads(raw)
+        entry = data.get("data", [{}])[0]
+        return {"value": entry.get("value"), "label": entry.get("value_classification")}
+    except Exception:
+        return {}
+
+
+async def market_data_loop():
+    """Continuously fetch raw market data (every 15 min)."""
+    logger.info("Market data daemon started — fetching every %ds", MARKET_INTERVAL)
+    while True:
+        try:
+            stocks = await _fetch_stock_prices()
+            crypto = await _fetch_crypto_prices()
+            fng = await _fetch_fear_greed()
+
+            intel = {
+                "stocks": stocks,
+                "crypto": crypto,
+                "fear_greed": fng,
+                "market_open": _is_market_open(),
+            }
+            _save_intel("market_data", intel)
+
+            stock_count = len(stocks)
+            crypto_count = len(crypto)
+            logger.info(f"Market data updated: {stock_count} stocks, {crypto_count} crypto")
+
+        except Exception as e:
+            logger.warning(f"Market data fetch error: {e}")
+
+        await asyncio.sleep(MARKET_INTERVAL)
+
+
+async def deep_analysis_loop():
+    """Spider-powered deep analysis (every 1 hour).
+
+    Uses the Markets research spider to analyze trends from the raw data.
+    """
+    logger.info("Deep analysis daemon started — analyzing every %ds", DEEP_INTERVAL)
+    # Wait for first market data fetch
+    await asyncio.sleep(60)
+
+    while True:
+        try:
+            # Load latest market data
+            market_file = INTEL_DIR / "market_data.json"
+            if not market_file.exists():
+                await asyncio.sleep(300)
+                continue
+
+            market_data = json.loads(market_file.read_text())
+
+            # Use the Markets research spider for analysis
+            from agentic_hub.config import get_settings, load_models_config
+            from agentic_hub.core.gpu_scheduler import get_gpu_scheduler
+            from agentic_hub.core.ollama_client import get_ollama
+
+            config = load_models_config()
+            mm_cfg = config.get("money_maker", {})
+            markets_model = mm_cfg.get("research_spiders", {}).get("markets", {}).get("model", "qwen-fast")
+            settings = get_settings()
+
+            scheduler = get_gpu_scheduler()
+            await scheduler.ensure_model(markets_model)
+            ollama = get_ollama()
+
+            # Build analysis prompt with current data
+            stock_summary = ""
+            for sym, d in list(market_data.get("stocks", {}).items())[:15]:
+                pct = d.get("change_pct", 0)
+                arrow = "🟢" if pct > 0 else "🔴" if pct < 0 else "⚪"
+                stock_summary += f"  {arrow} {sym}: ${d.get('price', 0):.2f} ({pct:+.2f}%)\n"
+
+            crypto_summary = ""
+            for coin, d in market_data.get("crypto", {}).items():
+                pct = d.get("usd_24h_change", 0)
+                arrow = "🟢" if pct > 0 else "🔴"
+                crypto_summary += f"  {arrow} {coin}: ${d.get('usd', 0):,.2f} ({pct:+.1f}%)\n"
+
+            fng = market_data.get("fear_greed", {})
+            fng_text = f"Fear & Greed: {fng.get('value', '?')} ({fng.get('label', '?')})" if fng else ""
+
+            analysis = await ollama.chat(
+                model=markets_model,
+                messages=[
+                    {"role": "system", "content": (
+                        "You are a financial research analyst. Analyze the current market data below. "
+                        "Provide: (1) Market sentiment summary, (2) Top 3 opportunities, (3) Top 3 risks, "
+                        "(4) Sector rotation signals, (5) Crypto market cycle position. "
+                        "Be specific. Use the actual numbers. No disclaimers."
+                    )},
+                    {"role": "user", "content": (
+                        f"CURRENT MARKET DATA ({market_data.get('timestamp', 'now')}):\n\n"
+                        f"STOCKS:\n{stock_summary}\n"
+                        f"CRYPTO:\n{crypto_summary}\n"
+                        f"{fng_text}\n"
+                        f"Market {'OPEN' if market_data.get('market_open') else 'CLOSED'}"
+                    )},
+                ],
+                stream=False,
+                keep_alive=settings.model_keep_alive,
+            )
+
+            _save_intel("deep_analysis", {
+                "analysis": analysis,
+                "based_on": market_data.get("timestamp", ""),
+            })
+            logger.info("Deep analysis updated")
+
+        except Exception as e:
+            logger.warning(f"Deep analysis error: {e}")
+
+        await asyncio.sleep(DEEP_INTERVAL)
+
+
+def _load_state(key: str) -> dict:
+    _ensure_dirs()
+    path = STATE_DIR / f"{key}.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def _save_state(key: str, state: dict) -> None:
+    _ensure_dirs()
+    path = STATE_DIR / f"{key}.json"
+    try:
+        path.write_text(json.dumps(state, indent=2, default=str))
+    except Exception:
+        pass
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _parse_feed(xml_text: str, limit: int = 20) -> list[dict[str, str]]:
+    """Parse RSS/Atom feed items (best-effort, no dependencies)."""
+    import xml.etree.ElementTree as ET
+
+    items: list[dict[str, str]] = []
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return items
+
+    # RSS: channel/item
+    channel = root.find("channel")
+    if channel is not None:
+        for it in channel.findall("item")[:limit]:
+            title = (it.findtext("title") or "").strip()
+            link = (it.findtext("link") or "").strip()
+            guid = (it.findtext("guid") or "").strip()
+            pub = (it.findtext("pubDate") or "").strip()
+            items.append({"id": guid or link or title, "title": title, "link": link, "published": pub})
+        return items
+
+    # Atom: entry (namespaced)
+    ns = "{http://www.w3.org/2005/Atom}"
+    for entry in root.findall(f".//{ns}entry")[:limit]:
+        title = (entry.findtext(f"{ns}title") or "").strip()
+        entry_id = (entry.findtext(f"{ns}id") or "").strip()
+        updated = (entry.findtext(f"{ns}updated") or "").strip()
+        link_el = entry.find(f"{ns}link")
+        link = (link_el.get("href") if link_el is not None else "") or ""
+        items.append({"id": entry_id or link or title, "title": title, "link": link.strip(), "published": updated})
+    return items
+
+
+def _extract_kev_items(data: dict[str, Any], limit: int = 25) -> list[dict[str, str]]:
+    """Extract a compact list of CISA KEV entries as feed-like items."""
+    vulns = data.get("vulnerabilities", [])
+    if not isinstance(vulns, list):
+        return []
+
+    def _key(v: dict) -> str:
+        return str(v.get("dateAdded") or v.get("dueDate") or "")
+
+    sorted_v = sorted([v for v in vulns if isinstance(v, dict)], key=_key, reverse=True)[:limit]
+    out: list[dict[str, str]] = []
+    for v in sorted_v:
+        cve = str(v.get("cveID", "")).strip()
+        title = str(v.get("vulnerabilityName", "")).strip()
+        date_added = str(v.get("dateAdded", "")).strip()
+        out.append({"id": cve or title, "title": f"{cve} {title}".strip(), "published": date_added, "link": ""})
+    return out
+
+
+async def _monitor_sources(spider_key: str, cfg: dict) -> dict:
+    """Fetch configured sources, detect deltas, and return a compact snapshot."""
+    sources = cfg.get("sources", {}) if isinstance(cfg.get("sources"), dict) else {}
+    rss_urls: list[str] = list(sources.get("rss", []) or [])
+    pages: list[str] = list(sources.get("pages", []) or [])
+    extractors: list[dict] = list(sources.get("extractors", []) or [])
+    stockout_keywords: list[str] = list(sources.get("stockout_keywords", []) or [])
+
+    state = _load_state(spider_key)
+    seen_ids: set[str] = set(state.get("seen_ids", []) or [])
+    page_hashes: dict[str, str] = dict(state.get("page_hashes", {}) or {})
+
+    new_items: list[dict[str, str]] = []
+
+    # RSS/Atom sources
+    for url in rss_urls[:30]:
+        raw = await _fetch_url(url)
+        items = _parse_feed(raw, limit=20)
+        for it in items:
+            item_id = (it.get("id") or "").strip()
+            if item_id and item_id not in seen_ids:
+                new_items.append({**it, "source": url})
+                seen_ids.add(item_id)
+
+    # Page change sources (HTML or JSON)
+    page_changes: list[dict[str, str]] = []
+    for url in pages[:60]:
+        raw = await _fetch_url(url)
+        if raw.startswith("Error:"):
+            continue
+        h = _sha256(raw[:200_000])  # cap for hashing stability
+        prev = page_hashes.get(url, "")
+        if prev and prev != h:
+            change: dict[str, str] = {"url": url, "old_hash": prev, "new_hash": h}
+            lowered = raw.lower()
+            hits = [k for k in stockout_keywords if k.lower() in lowered][:5]
+            if hits:
+                change["keyword_hits"] = ", ".join(hits)
+            page_changes.append(change)
+        page_hashes[url] = h
+
+        # Special-case: CISA KEV JSON → treat each vulnerability as a "feed item"
+        if "known_exploited_vulnerabilities.json" in url:
+            try:
+                data = json.loads(raw)
+                kev_items = _extract_kev_items(data, limit=25)
+                for it in kev_items:
+                    item_id = (it.get("id") or "").strip()
+                    if item_id and item_id not in seen_ids:
+                        new_items.append({**it, "source": url})
+                        seen_ids.add(item_id)
+            except Exception:
+                pass
+
+    # Regex extractors (vendor price drift, lead-time, MOQ, etc.)
+    extracted: list[dict[str, str]] = []
+    import re
+    for ex in extractors[:60]:
+        if not isinstance(ex, dict):
+            continue
+        url = str(ex.get("url", "")).strip()
+        pattern = str(ex.get("pattern", "")).strip()
+        label = str(ex.get("label", url)).strip()
+        if not url or not pattern:
+            continue
+        raw = await _fetch_url(url)
+        if raw.startswith("Error:"):
+            continue
+        try:
+            m = re.search(pattern, raw, flags=re.IGNORECASE | re.MULTILINE)
+            if m:
+                extracted.append({"label": label, "url": url, "value": (m.group(1) or "").strip()[:100]})
+        except re.error:
+            continue
+
+    # Keep state bounded
+    state["seen_ids"] = list(seen_ids)[-500:]
+    state["page_hashes"] = page_hashes
+    _save_state(spider_key, state)
+
+    return {
+        "new_items": new_items[:30],
+        "page_changes": page_changes[:20],
+        "extracted": extracted[:30],
+    }
+
+
+async def always_on_research_loop(spider_key: str):
+    """Run a configured Money Maker research spider on a timer (lawful monitoring only)."""
+    logger.info("Always-on research loop started: %s", spider_key)
+    while True:
+        try:
+            from agentic_hub.config import load_models_config, get_settings
+            from agentic_hub.core.gpu_scheduler import get_gpu_scheduler
+            from agentic_hub.core.ollama_client import get_ollama
+
+            config = load_models_config()
+            mm_cfg = config.get("money_maker", {}) or {}
+            spiders = mm_cfg.get("research_spiders", {}) or {}
+            cfg = spiders.get(spider_key, {}) if isinstance(spiders, dict) else {}
+
+            if not isinstance(cfg, dict) or not cfg.get("always_on", False):
+                await asyncio.sleep(60)
+                continue
+
+            interval = int(cfg.get("interval_sec") or 3600)
+            model = str(cfg.get("model") or "qwen-fast")
+            focus = str(cfg.get("focus") or "")
+
+            snapshot = await _monitor_sources(spider_key, cfg)
+            summary = ""
+
+            should_summarize = bool(snapshot.get("new_items") or snapshot.get("page_changes") or snapshot.get("extracted"))
+            if should_summarize:
+                settings = get_settings()
+                scheduler = get_gpu_scheduler()
+                await scheduler.ensure_model(model)
+                ollama = get_ollama()
+
+                prompt = (
+                    f"ROLE: Money Maker private research spider ({spider_key}).\n"
+                    f"FOCUS: {focus}\n\n"
+                    "RULES:\n"
+                    "- Only lawful, ethical business intelligence and defensive monitoring.\n"
+                    "- Do NOT suggest deception, market manipulation, fraud, hacking, or targeting vulnerable people.\n"
+                    "- Provide specific signals, ranked opportunities, and concrete next steps.\n\n"
+                    "DATA:\n"
+                    f"{json.dumps(snapshot, indent=2)[:20_000]}"
+                )
+
+                summary = await ollama.chat(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": "You write concise, high-signal intel briefs."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    stream=False,
+                    keep_alive=settings.model_keep_alive,
+                )
+
+            _save_intel(spider_key, {
+                "spider": spider_key,
+                "display_name": cfg.get("display_name", spider_key),
+                "model": model,
+                "snapshot": snapshot,
+                "summary": summary,
+            })
+
+            await asyncio.sleep(max(60, interval))
+
+        except Exception as e:
+            logger.warning("Research loop error (%s): %s", spider_key, e)
+            await asyncio.sleep(300)
+
+
+def _is_market_open() -> bool:
+    """Check if US stock market is currently open (rough check)."""
+    now = datetime.now()
+    # Weekday 9:30 AM - 4:00 PM ET (approximate — doesn't account for timezone perfectly)
+    if now.weekday() >= 5:  # weekend
+        return False
+    hour = now.hour
+    return 9 <= hour <= 16
+
+
+def get_latest_intel() -> str:
+    """Get all pre-fetched intel for injection into Money Maker's context.
+
+    This is what Money Maker reads when the user asks a question —
+    no delay, the data is already here.
+    """
+    _ensure_dirs()
+    parts = []
+
+    # Latest market data
+    market_file = INTEL_DIR / "market_data.json"
+    if market_file.exists():
+        try:
+            data = json.loads(market_file.read_text())
+            ts = data.get("timestamp", "unknown")
+            parts.append(f"=== LIVE MARKET DATA (as of {ts}) ===\n")
+
+            for sym, d in data.get("stocks", {}).items():
+                pct = d.get("change_pct", 0)
+                div = d.get("div_yield", 0)
+                div_str = f" | div {div*100:.1f}%" if div else ""
+                parts.append(f"  {sym}: ${d.get('price',0):.2f} ({pct:+.2f}%){div_str}")
+
+            parts.append("")
+            for coin, d in data.get("crypto", {}).items():
+                pct = d.get("usd_24h_change", 0)
+                mcap = d.get("usd_market_cap", 0)
+                parts.append(f"  {coin}: ${d.get('usd',0):,.2f} ({pct:+.1f}%) mcap: ${mcap/1e9:.1f}B")
+
+            fng = data.get("fear_greed", {})
+            if fng:
+                parts.append(f"\n  Fear & Greed Index: {fng.get('value','?')} — {fng.get('label','?')}")
+        except Exception:
+            pass
+
+    # Latest deep analysis
+    analysis_file = INTEL_DIR / "deep_analysis.json"
+    if analysis_file.exists():
+        try:
+            data = json.loads(analysis_file.read_text())
+            parts.append(f"\n=== ANALYSIS (as of {data.get('timestamp','?')}) ===")
+            parts.append(data.get("analysis", "No analysis yet."))
+        except Exception:
+            pass
+
+    # Always-on Money Maker research spiders (business intel, procurement, security, etc.)
+    try:
+        from agentic_hub.config import load_models_config
+        config = load_models_config()
+        mm_cfg = config.get("money_maker", {}) or {}
+        spiders = mm_cfg.get("research_spiders", {}) or {}
+        if isinstance(spiders, dict):
+            for key, cfg in spiders.items():
+                if not isinstance(cfg, dict) or not cfg.get("always_on", False):
+                    continue
+                if key in {"markets"}:
+                    continue  # shown via market_data + deep_analysis
+                intel_file = INTEL_DIR / f"{key}.json"
+                if not intel_file.exists():
+                    continue
+                data = json.loads(intel_file.read_text())
+                ts = data.get("timestamp", "?")
+                name = cfg.get("display_name", key)
+                summary = (data.get("summary", "") or "").strip()
+                if summary:
+                    parts.append(f"\n=== {name.upper()} (as of {ts}) ===")
+                    parts.append(summary[:2000])
+    except Exception:
+        pass
+
+    if not parts:
+        return "No market intel available yet. Research spiders are still gathering data."
+
+    return "\n".join(parts)
+
+
+# Common ticker → CoinGecko-id aliases. The crypto cache above is keyed by
+# CoinGecko ids (e.g. 'bitcoin', 'avalanche-2', 'polygon-ecosystem-token'),
+# not tickers, so callers searching for "BTC" / "AVAX" / "MATIC" would miss
+# the cache without this map. Extend when the fetch list grows.
+_CRYPTO_TICKER_ALIASES: dict[str, str] = {
+    "BTC": "bitcoin",
+    "ETH": "ethereum",
+    "SOL": "solana",
+    "ADA": "cardano",
+    "DOGE": "dogecoin",
+    "LINK": "chainlink",
+    "AVAX": "avalanche-2",
+    "DOT": "polkadot",
+    "MATIC": "polygon-ecosystem-token",
+    "UNI": "uniswap",
+}
+
+
+def get_symbol_data(symbol: str) -> dict | None:
+    """Structured per-symbol lookup over the same cache `get_latest_intel`
+    flattens into a human-readable blob.
+
+    Returns None if the cache file isn't there yet, the JSON is unreadable,
+    or the symbol isn't in either the stocks or crypto buckets. Callers
+    (Siri Shortcuts, API quote endpoints) should treat None as "no data yet".
+    """
+    _ensure_dirs()
+    market_file = INTEL_DIR / "market_data.json"
+    if not market_file.exists():
+        return None
+    try:
+        data = json.loads(market_file.read_text())
+    except Exception:
+        return None
+    sym = symbol.upper()
+    ts = data.get("timestamp")
+    stocks = data.get("stocks", {}) or {}
+    if sym in stocks:
+        return {"type": "stock", "symbol": sym, "timestamp": ts, **stocks[sym]}
+    crypto = data.get("crypto", {}) or {}
+    # Try (in order) ticker alias → CoinGecko id, then the raw input cased
+    # both ways. The alias lookup is what "BTC" / "AVAX" / "MATIC" need to
+    # hit the cache, since CoinGecko ids don't match tickers directly.
+    aliased = _CRYPTO_TICKER_ALIASES.get(sym)
+    candidates = []
+    if aliased:
+        candidates.append(aliased)
+    candidates.extend((sym.lower(), sym))
+    for key in candidates:
+        if key in crypto:
+            return {"type": "crypto", "symbol": sym, "timestamp": ts, **crypto[key]}
+    return None
+
+
+# Long-lived background tasks — keep strong references so the event loop
+# can't garbage-collect them mid-run (RUF006). Tasks self-remove from the
+# set when they complete via add_done_callback(discard).
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_bg(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+
+
+async def start_daemon():
+    """Start all background research loops. Called on server startup."""
+    global _daemon_started_at
+    _daemon_started_at = time.time()
+    _ensure_dirs()
+    logger.info("Starting Money Maker research daemon...")
+    _spawn_bg(market_data_loop())
+    _spawn_bg(deep_analysis_loop())
+    # Start any configured always-on Money Maker research spiders (lawful monitoring only)
+    try:
+        from agentic_hub.config import load_models_config
+        config = load_models_config()
+        mm_cfg = config.get("money_maker", {}) or {}
+        spiders = mm_cfg.get("research_spiders", {}) or {}
+        if isinstance(spiders, dict):
+            for key, cfg in spiders.items():
+                if key == "markets":
+                    continue
+                if isinstance(cfg, dict) and cfg.get("always_on", False):
+                    _spawn_bg(always_on_research_loop(key))
+    except Exception as e:
+        logger.debug("Always-on spider startup skipped: %s", e)
