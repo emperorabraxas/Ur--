@@ -1,0 +1,51 @@
+# Ignore everything by default
+*
+
+# Allow Git to see directories (needed for traversing into whitelisted folders)
+!*/
+
+# Whitelist specific directories and their contents
+# Project files you actually want to track
+!project/
+!project/**/
+!test/
+!test/**/
+!spider.Web/
+!spider.Web/**/
+!uwm-integration/lambda/
+!uwm-integration/lambda/**
+!uwm-integration/scripts/
+!uwm-integration/scripts/**
+
+# Additionally whitelist specific root files if needed
+!.gemini/
+!.claude/
+!.claude/commands/
+!.claude/agents/
+# Ignore data artifacts (rag.db is large and dynamic)
+spider.Web/data/rag.db
+spider.Web/data/rag.db-journal
+!spider.Web/desktop/target/
+!spider.Web/docs/anthropic/cookbook/
+!spider.Web/docs/anthropic/sdk-python/
+!spider.Web/docs/workspace-recovery-runbook.md
+.aider*
+
+# Build artifacts and dependencies
+**/node_modules/
+**/dist/
+**/build/
+**/.pytest_cache/
+**/.venv/
+**/.ruff_cache/
+**/.mypy_cache/
+**/__pycache__/
+
+# Logs and secrets
+*.log
+.env
+.env.*
+!.env.example
+uwm-integration/src/functions/nexa-hub-api/node_modules/
+.gitnexus
+uwm-integration/lambda/loan-import/node_modules/
